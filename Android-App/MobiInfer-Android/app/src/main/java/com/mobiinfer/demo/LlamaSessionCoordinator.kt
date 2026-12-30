@@ -309,19 +309,23 @@ internal class LlamaSessionCoordinator(
     }
 
     fun syncBridgeHistoryToNativeLocked() {
-        val textTurns = serverFirstBridge.snapshotTextTurnsForNativeSync()
-        if (textTurns.isEmpty()) {
+        val payload = LlamaEngineRuntimeHelpers.prepareBridgeNativeSyncPayload(
+            bridge = serverFirstBridge,
+            readUriBytes = readUriBytes,
+            onMissingUri = { uriString ->
+                Log.w(TAG, "syncBridgeHistoryToNative: image URI no longer readable, skipping: $uriString")
+            },
+        )
+        if (payload.roles.isEmpty()) {
             setNativeHistorySyncedWithBridge(true)
             return
         }
-        val roles = Array(textTurns.size) { textTurns[it].first }
-        val texts = Array(textTurns.size) { textTurns[it].second }
-        val counts = IntArray(textTurns.size) { 0 }
-        val rc = restoreHistoryNative(roles, texts, counts, emptyArray())
+        val rc = restoreHistoryNative(payload.roles, payload.texts, payload.imageCounts, payload.images)
         if (rc != 0) {
-            Log.w(TAG, "Failed to sync bridge text history back to native (code=$rc)")
+            Log.w(TAG, "Failed to sync bridge history back to native (code=$rc)")
         } else {
             setNativeHistorySyncedWithBridge(true)
+            Log.i(TAG, "Synced bridge history to native: ${payload.roles.size} turns, ${payload.images.size} images")
         }
     }
 }

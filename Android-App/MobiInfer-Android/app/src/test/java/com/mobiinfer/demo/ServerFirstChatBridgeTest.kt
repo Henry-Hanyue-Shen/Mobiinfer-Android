@@ -502,6 +502,63 @@ class ServerFirstChatBridgeTest {
     }
 
     @Test
+    fun imageDataUriDecodeRoundTripsEncoderAndRejectsMalformedInput() {
+        assertEquals("f", String(ServerFirstChatBridge.decodeBase64("Zg==")!!, StandardCharsets.US_ASCII))
+        assertEquals("foo", String(ServerFirstChatBridge.decodeBase64("Zm9v")!!, StandardCharsets.US_ASCII))
+        assertEquals("foobar", String(ServerFirstChatBridge.decodeBase64("Zm9vYmFy")!!, StandardCharsets.US_ASCII))
+        assertEquals(0, ServerFirstChatBridge.decodeBase64("")!!.size)
+
+        for (size in intArrayOf(1, 2, 3, 4, 5, 255, 1021)) {
+            val bytes = ByteArray(size) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+            val uri = ServerFirstChatBridge.encodeImageDataUri(bytes)
+            val decoded = ServerFirstChatBridge.decodeImageDataUri(uri)
+            assertNotNull(decoded)
+            assertTrue("size=$size", decoded!!.contentEquals(bytes))
+        }
+
+        assertNull(ServerFirstChatBridge.decodeImageDataUri("data:image/png;base64,@@@@"))
+        assertNull(ServerFirstChatBridge.decodeImageDataUri("data:image/png;base64,AAA"))
+        assertNull(ServerFirstChatBridge.decodeImageDataUri("data:image/png;base64,"))
+        assertNull(ServerFirstChatBridge.decodeImageDataUri("data:image/png,plain"))
+        assertNull(ServerFirstChatBridge.decodeImageDataUri("https://example.invalid/x.png"))
+        assertNull(ServerFirstChatBridge.decodeBase64("Zg="))
+        assertNull(ServerFirstChatBridge.decodeBase64("Z==="))
+    }
+
+    @Test
+    fun nativeSyncTurnsPreserveImageHistoryAndMatchTheLegacyTextView() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("System instructions")
+        val image = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+        bridge.addPendingImage(image)
+        val (_, user) = bridge.buildTurnRequest("qwen4", "Describe the image", 256, false, 0.0f)
+        bridge.commitTurn(user, "A small image.")
+        val (_, user2) = bridge.buildTurnRequest("qwen4", "Follow up", 256, false, 0.0f)
+        bridge.commitTurn(user2, "Follow-up answer.")
+
+        val turns = bridge.snapshotNativeSyncTurns()
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant"), turns.map { it.role })
+        assertEquals(1, turns[1].imageUris.size)
+        assertTrue(turns[1].imageUris[0].startsWith("data:image/jpeg;base64,"))
+        assertTrue(turns[3].imageUris.isEmpty())
+
+        // The legacy role/text view must stay byte-for-byte compatible.
+        val textTurns = bridge.snapshotTextTurnsForNativeSync()
+        assertEquals(turns.map { it.role to it.text }, textTurns)
+
+        val payload = LlamaEngineRuntimeHelpers.prepareBridgeNativeSyncPayload(
+            bridge = bridge,
+            readUriBytes = { null },
+        )
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant"), payload.roles.toList())
+        assertEquals(0, payload.imageCounts[0])
+        assertEquals(1, payload.imageCounts[1])
+        assertEquals(0, payload.imageCounts[3])
+        assertEquals(1, payload.images.size)
+        assertTrue(payload.images[0].contentEquals(image))
+    }
+
+    @Test
     fun streamChunkFormatterHandlesThinkingToolCallsAndImageToolRoundTrip() {
         val formatter = ServerFirstChatBridge.StreamChunkFormatter()
         assertEquals("<think>\nstep 1", formatter.onReasoningDelta("step 1"))

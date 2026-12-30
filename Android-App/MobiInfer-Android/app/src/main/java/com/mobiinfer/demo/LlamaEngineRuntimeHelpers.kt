@@ -241,4 +241,23 @@ internal object LlamaEngineRuntimeHelpers {
             bridgeRestore = bridgeRestore,
         )
     }
+
+    /**
+     * Builds the native history payload for a bridge→JNI sync from the full
+     * [ServerFirstChatBridge.snapshotNativeSyncTurns] view. Bridge image URIs are
+     * base64 data URIs, so they are decoded here before delegating to the shared
+     * [prepareHistoryRestorePayload] (content/file URIs still go through the
+     * caller's resolver).
+     */
+    fun prepareBridgeNativeSyncPayload(
+        bridge: ServerFirstChatBridge,
+        readUriBytes: (String) -> ByteArray?,
+        onMissingUri: (String) -> Unit = {},
+    ): HistoryRestorePayload = prepareHistoryRestorePayload(
+        turns = bridge.snapshotNativeSyncTurns(),
+        readUriBytes = { uri ->
+            if (uri.startsWith("data:")) ServerFirstChatBridge.decodeImageDataUri(uri) else readUriBytes(uri)
+        },
+        onMissingUri = onMissingUri,
+    )
 }

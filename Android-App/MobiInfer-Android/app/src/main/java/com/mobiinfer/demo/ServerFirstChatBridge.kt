@@ -206,29 +206,36 @@ internal class ServerFirstChatBridge {
     }
 
     /**
-     * Snapshots committed text turns (system + history) for syncing back into
-     * native `restoreHistory` if a turn falls back to JNI (e.g., first deferred
-     * vision reload mid-conversation).
+     * Snapshots the committed turn sequence for syncing back into native
+     * `restoreHistory` if a turn falls back to JNI (e.g., first deferred vision
+     * reload mid-conversation).
+     *
+     * Keeps the legacy alternating-role contract: consecutive tool results are
+     * merged into the preceding user turn. Unlike the text-only view, user
+     * turns retain their image data URIs so the sync does not silently drop
+     * earlier multimodal context.
      */
-    fun snapshotTextTurnsForNativeSync(): List<Pair<String, String>> {
-        val out = ArrayList<Pair<String, String>>(history.size + 1)
-        systemPrompt?.let { out.add("system" to it) }
+    fun snapshotNativeSyncTurns(): List<ChatHistoryTurn> {
+        val out = ArrayList<ChatHistoryTurn>(history.size + 1)
+        systemPrompt?.let { out.add(ChatHistoryTurn(role = "system", text = it)) }
         for (msg in history) {
             when (msg) {
-                is LocalServerChatClient.ChatMessage.System -> out.add("system" to msg.content)
-                is LocalServerChatClient.ChatMessage.User -> out.add("user" to msg.text)
+                is LocalServerChatClient.ChatMessage.System ->
+                    out.add(ChatHistoryTurn(role = "system", text = msg.content))
+                is LocalServerChatClient.ChatMessage.User ->
+                    out.add(ChatHistoryTurn(role = "user", text = msg.text, imageUris = msg.imageDataUris))
                 is LocalServerChatClient.ChatMessage.Assistant -> {
                     val text = formatAssistantTurnText(msg)
-                    if (text.isNotEmpty()) out.add("assistant" to text)
+                    if (text.isNotEmpty()) out.add(ChatHistoryTurn(role = "assistant", text = text))
                 }
                 is LocalServerChatClient.ChatMessage.Tool -> {
                     if (msg.content.isNotEmpty()) {
                         val wrapped = wrapToolContentForLegacyUserTurn(msg.name, msg.content)
                         val prev = out.lastOrNull()
-                        if (prev != null && prev.first == "user") {
-                            out[out.lastIndex] = "user" to "${prev.second}\n$wrapped"
+                        if (prev != null && prev.role == "user") {
+                            out[out.lastIndex] = prev.copy(text = "${prev.text}\n$wrapped")
                         } else {
-                            out.add("user" to wrapped)
+                            out.add(ChatHistoryTurn(role = "user", text = wrapped))
                         }
                     }
                 }
@@ -236,6 +243,13 @@ internal class ServerFirstChatBridge {
         }
         return out
     }
+
+    /**
+     * Text-only legacy view of [snapshotNativeSyncTurns], kept for callers that
+     * only compare role/text pairs. New sync code must use the full turn view.
+     */
+    fun snapshotTextTurnsForNativeSync(): List<Pair<String, String>> =
+        snapshotNativeSyncTurns().map { it.role to it.text }
 
     internal fun activeCompactionCheckpoint(): ContextFolder.CompactionCheckpoint? = activeCheckpoint
 
@@ -1376,6 +1390,64 @@ internal class ServerFirstChatBridge {
                 i += 3
             }
             return out.toString()
+        }
+
+        private fun base64Value(ch: Char): Int = when (ch) {
+            in 'A'..'Z' -> ch - 'A'
+            in 'a'..'z' -> ch - 'a' + 26
+            in '0'..'9' -> ch - '0' + 52
+            '+' -> 62
+            '/' -> 63
+            else -> -1
+        }
+
+        /**
+         * Pure RFC-4648 decoder for the data URIs produced by [encodeImageDataUri].
+         * Mirrors [encodeBase64] so legacy native history sync can restore earlier
+         * bridge images without depending on API-26+ `java.util.Base64`. Returns
+         * null for malformed input so a bad URI fails closed for that image only.
+         */
+        internal fun decodeBase64(text: String): ByteArray? {
+            if (text.isEmpty()) return ByteArray(0)
+            if (text.length % 4 != 0) return null
+            val out = ByteArray((text.length / 4) * 3)
+            var outAt = 0
+            var i = 0
+            while (i < text.length) {
+                val c2 = text[i + 2]
+                val c3 = text[i + 3]
+                val pad2 = c2 == '='
+                val pad3 = c3 == '='
+                if (pad2 && !pad3) return null
+                val v0 = base64Value(text[i])
+                val v1 = base64Value(text[i + 1])
+                val v2 = if (pad2) 0 else base64Value(c2)
+                val v3 = if (pad3) 0 else base64Value(c3)
+                if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null
+                if ((pad2 || pad3) && i + 4 != text.length) return null
+                if (pad2 && (v1 and 0x0F) != 0) return null
+                if (pad3 && !pad2 && (v2 and 0x03) != 0) return null
+                val triple = (v0 shl 18) or (v1 shl 12) or (v2 shl 6) or v3
+                out[outAt++] = (triple ushr 16).toByte()
+                if (!pad2) out[outAt++] = (triple ushr 8).toByte()
+                if (!pad3) out[outAt++] = triple.toByte()
+                i += 4
+            }
+            return if (outAt == out.size) out else out.copyOf(outAt)
+        }
+
+        /**
+         * Decodes a `data:<mime>;base64,<payload>` image URI (the exact form
+         * [encodeImageDataUri] writes). Returns null for non-data URIs, non-base64
+         * data URIs, or malformed payloads; an empty image is treated as missing.
+         */
+        internal fun decodeImageDataUri(uri: String): ByteArray? {
+            if (!uri.startsWith("data:")) return null
+            val comma = uri.indexOf(',')
+            if (comma < 0) return null
+            if (!uri.substring(5, comma).endsWith(";base64")) return null
+            val decoded = decodeBase64(uri.substring(comma + 1)) ?: return null
+            return decoded.takeIf { it.isNotEmpty() }
         }
 
         private fun buildPromptArgumentsJson(prompt: String): String =
